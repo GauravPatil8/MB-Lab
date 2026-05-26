@@ -10,19 +10,23 @@ blender -b -P scripts/generate_balanced_mblab_dataset.py -- \
   --seed 42 \
   --jitter-sigma 0.03 \
   --jitter-fraction 0.2 \
-  --use-expressions \
-  --expression-prob 1.0
+  --no-expressions \
+  --expression-prob 0.2
 """
 
 import argparse
 import importlib.util
 import itertools
 import json
+import math
+import os
 import random
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
+# pyrefly: ignore [missing-import]
 import bpy
 
 
@@ -95,11 +99,35 @@ def remove_subsurf_modifier(obj):
         obj.modifiers.remove(mod)
 
 
-def export_obj_from_evaluated(obj, out_path: Path):
+def remove_eyelashes_from_mesh(mesh, obj):
+    import bmesh
+    eyelash_indices = [i for i, slot in enumerate(obj.material_slots) if slot.material and "eyelash" in slot.material.name.lower()]
+    if eyelash_indices:
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        faces_to_delete = [f for f in bm.faces if f.material_index in eyelash_indices]
+        if faces_to_delete:
+            bmesh.ops.delete(bm, geom=faces_to_delete, context="FACES")
+            orphan_verts = [v for v in bm.verts if not v.link_faces]
+            if orphan_verts:
+                bmesh.ops.delete(bm, geom=orphan_verts, context="VERTS")
+            bm.to_mesh(mesh)
+        bm.free()
+
+
+def export_obj_from_evaluated(obj, out_path: Path, exclude_eyelashes: bool = False, rotation: tuple = None):
     depsgraph = bpy.context.evaluated_depsgraph_get()
     obj_eval = obj.evaluated_get(depsgraph)
     mesh = bpy.data.meshes.new_from_object(obj_eval, depsgraph=depsgraph)
     mesh.transform(obj.matrix_world)
+
+    if rotation and any(rotation):
+        import mathutils
+        rot_matrix = mathutils.Euler(rotation).to_matrix().to_4x4()
+        mesh.transform(rot_matrix)
+
+    if exclude_eyelashes:
+        remove_eyelashes_from_mesh(mesh, obj)
 
     with out_path.open("w", encoding="utf-8", newline="\n") as f:
         f.write("# MB-Lab posed mesh\n")
@@ -114,11 +142,19 @@ def export_obj_from_evaluated(obj, out_path: Path):
     bpy.data.meshes.remove(mesh)
 
 
-def export_ply_from_evaluated(obj, out_path: Path):
+def export_ply_from_evaluated(obj, out_path: Path, exclude_eyelashes: bool = False, rotation: tuple = None):
     depsgraph = bpy.context.evaluated_depsgraph_get()
     obj_eval = obj.evaluated_get(depsgraph)
     mesh = bpy.data.meshes.new_from_object(obj_eval, depsgraph=depsgraph)
     mesh.transform(obj.matrix_world)
+
+    if rotation and any(rotation):
+        import mathutils
+        rot_matrix = mathutils.Euler(rotation).to_matrix().to_4x4()
+        mesh.transform(rot_matrix)
+
+    if exclude_eyelashes:
+        remove_eyelashes_from_mesh(mesh, obj)
     # Blender API compatibility: calc_normals() is not available in newer versions.
     if hasattr(mesh, "calc_normals"):
         mesh.calc_normals()
@@ -233,9 +269,10 @@ def parse_args(argv):
                     help="Stddev for per-slider perturbation after preset load")
     ap.add_argument("--jitter-fraction", type=float, default=0.20,
                     help="Fraction of sliders to perturb per sample")
-    ap.add_argument("--use-expressions", action="store_true",
-                    help="Apply combined facial expression presets")
-    ap.add_argument("--expression-prob", type=float, default=1.0,
+    ap.add_argument("--no-expressions", dest="use_expressions", action="store_false",
+                    help="Disable combined facial expression presets")
+    ap.set_defaults(use_expressions=True)
+    ap.add_argument("--expression-prob", type=float, default=0.2,
                     help="Probability of applying a face expression on each sample")
     ap.add_argument("--human-expr-dir", default="data/expressions_comb/human_expressions",
                     help="Path relative to --repo (or absolute path) for human expression presets")
@@ -245,8 +282,116 @@ def parse_args(argv):
                     help="Minimum random expression intensity scale")
     ap.add_argument("--expr-scale-max", type=float, default=1.1,
                     help="Maximum random expression intensity scale")
-    ap.add_argument("--export", choices=["obj", "ply"], default="ply")
+    ap.add_argument("--export", choices=["obj", "ply"], default="obj")
+    ap.add_argument("--exclude-eyelashes", action="store_true",
+                    help="Exclude eyelashes geometry from the exported meshes")
+    ap.add_argument("--rotations-per-mesh", type=int, default=5,
+                    help="Number of random rotation augmentations per sample")
+    ap.add_argument("--rotation-min", type=float, default=-180.0,
+                    help="Minimum random rotation angle in degrees")
+    ap.add_argument("--rotation-max", type=float, default=180.0,
+                    help="Maximum random rotation angle in degrees")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="Number of parallel Blender worker processes")
+    ap.add_argument("--worker-id", type=int, default=-1,
+                    help="Internal: worker id for sharded generation")
+    ap.add_argument("--start-index", type=int, default=0,
+                    help="Internal: starting sample index offset")
+    ap.add_argument("--blender-exe", default="",
+                    help="Path to Blender executable for parallel workers")
     return ap.parse_args(argv)
+
+
+def run_parallel_workers(args, script_path: Path):
+    workers = args.workers
+    blender_exe = args.blender_exe if args.blender_exe else bpy.app.binary_path
+    if not blender_exe:
+        raise RuntimeError("Could not determine Blender executable path. Pass --blender-exe.")
+
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    counts = []
+    starts = []
+    base = args.samples // workers
+    rem = args.samples % workers
+    idx = 0
+    for i in range(workers):
+        n = base + (1 if i < rem else 0)
+        counts.append(n)
+        starts.append(idx)
+        idx += n
+
+    procs = []
+    for wid in range(workers):
+        if counts[wid] == 0:
+            continue
+        cmd = [
+            blender_exe,
+            "-b",
+            "-P",
+            str(script_path),
+            "--",
+            "--repo",
+            args.repo,
+            "--out",
+            args.out,
+            "--samples",
+            str(counts[wid]),
+            "--seed",
+            str(args.seed + wid),
+            "--jitter-sigma",
+            str(args.jitter_sigma),
+            "--jitter-fraction",
+            str(args.jitter_fraction),
+            "--expression-prob",
+            str(args.expression_prob),
+            "--human-expr-dir",
+            args.human_expr_dir,
+            "--anime-expr-dir",
+            args.anime_expr_dir,
+            "--expr-scale-min",
+            str(args.expr_scale_min),
+            "--expr-scale-max",
+            str(args.expr_scale_max),
+            "--export",
+            args.export,
+            "--workers",
+            "1",
+            "--worker-id",
+            str(wid),
+            "--start-index",
+            str(starts[wid] * args.rotations_per_mesh),
+            "--rotations-per-mesh",
+            str(args.rotations_per_mesh),
+            "--rotation-min",
+            str(args.rotation_min),
+            "--rotation-max",
+            str(args.rotation_max),
+        ]
+        if not args.use_expressions:
+            cmd.append("--no-expressions")
+        if args.exclude_eyelashes:
+            cmd.append("--exclude-eyelashes")
+        procs.append((wid, subprocess.Popen(cmd)))
+
+    failed = []
+    for wid, proc in procs:
+        rc = proc.wait()
+        if rc != 0:
+            failed.append((wid, rc))
+    if failed:
+        raise RuntimeError(f"Worker failures: {failed}")
+
+    # Merge worker metadata files into final metadata.jsonl.
+    final_meta = out_dir / "metadata.jsonl"
+    with final_meta.open("w", encoding="utf-8", newline="\n") as out_f:
+        for wid in range(workers):
+            part = out_dir / f"metadata.worker_{wid:03d}.jsonl"
+            if part.exists():
+                out_f.write(part.read_text(encoding="utf-8"))
+                part.unlink()
+    print(f"Done. Parallel generation completed with {workers} workers.")
+    print(f"Metadata: {final_meta}")
 
 
 def main():
@@ -259,6 +404,8 @@ def main():
 
     if args.samples < 1:
         raise ValueError("--samples must be >= 1")
+    if args.workers < 1:
+        raise ValueError("--workers must be >= 1")
     if not (0.0 < args.jitter_fraction <= 1.0):
         raise ValueError("--jitter-fraction must be in (0, 1]")
     if args.jitter_sigma <= 0.0:
@@ -269,12 +416,24 @@ def main():
         raise ValueError("--expr-scale-min and --expr-scale-max must be > 0")
     if args.expr_scale_min > args.expr_scale_max:
         raise ValueError("--expr-scale-min must be <= --expr-scale-max")
+    if args.rotations_per_mesh < 1:
+        raise ValueError("--rotations-per-mesh must be >= 1")
+    if args.rotation_min > args.rotation_max:
+        raise ValueError("--rotation-min must be <= --rotation-max")
 
     repo_dir = Path(args.repo).resolve()
     out_dir = Path(args.out).resolve()
     mesh_dir = out_dir / "meshes"
     mesh_dir.mkdir(parents=True, exist_ok=True)
-    metadata_path = out_dir / "metadata.jsonl"
+    if args.worker_id >= 0:
+        metadata_path = out_dir / f"metadata.worker_{args.worker_id:03d}.jsonl"
+    else:
+        metadata_path = out_dir / "metadata.jsonl"
+
+    # Parent process: launch worker subprocesses and return.
+    if args.workers > 1 and args.worker_id < 0:
+        run_parallel_workers(args, Path(__file__).resolve())
+        return
 
     rng = random.Random(args.seed)
 
@@ -327,7 +486,8 @@ def main():
     scn.mblab_use_cycles = False
     scn.mblab_use_eevee = False
 
-    global_idx = 0
+    global_idx = args.start_index
+    sample_idx = args.start_index // args.rotations_per_mesh
     with metadata_path.open("w", encoding="utf-8", newline="\n") as mf:
         for cid in characters:
             target = char_targets[cid]
@@ -375,33 +535,57 @@ def main():
                     use_retarget=True,
                 )
 
-                mesh_ext = args.export
-                mesh_name = f"{global_idx:07d}_{cid}.{mesh_ext}"
-                mesh_path = mesh_dir / mesh_name
-                if args.export == "ply":
-                    export_ply_from_evaluated(body, mesh_path)
-                else:
-                    export_obj_from_evaluated(body, mesh_path)
+                for rot_i in range(args.rotations_per_mesh):
+                    if rot_i == 0:
+                        rx = ry = rz = 0.0
+                    else:
+                        rx = math.radians(rng.uniform(args.rotation_min, args.rotation_max))
+                        ry = math.radians(rng.uniform(args.rotation_min, args.rotation_max))
+                        rz = math.radians(rng.uniform(args.rotation_min, args.rotation_max))
+                    rotation = (rx, ry, rz)
 
-                rec = {
-                    "index": global_idx,
-                    "character_id": cid,
-                    "character_sample_index": local_i,
-                    "mesh": str(mesh_path),
-                    "preset": str(preset_path),
-                    "pose": str(pose_path),
-                    "expression": str(expression_path) if expression_path else None,
-                    "expression_scale": expression_scale,
-                    "morph_jitter_sigma": args.jitter_sigma,
-                    "morph_jitter_fraction": args.jitter_fraction,
-                    "morph_jitter_slider_count": changed_sliders,
-                    "seed": args.seed,
-                }
-                mf.write(json.dumps(rec) + "\n")
+                    mesh_ext = args.export
+                    mesh_name = f"{sample_idx:07d}_rot{rot_i}_{cid}.{mesh_ext}"
+                    mesh_path = mesh_dir / mesh_name
+                    if args.export == "ply":
+                        export_ply_from_evaluated(
+                            body,
+                            mesh_path,
+                            exclude_eyelashes=args.exclude_eyelashes,
+                            rotation=rotation,
+                        )
+                    else:
+                        export_obj_from_evaluated(
+                            body,
+                            mesh_path,
+                            exclude_eyelashes=args.exclude_eyelashes,
+                            rotation=rotation,
+                        )
 
-                global_idx += 1
-                if global_idx % 100 == 0:
-                    print(f"Generated {global_idx}/{args.samples}")
+                    rec = {
+                        "index": global_idx,
+                        "sample_index": sample_idx,
+                        "rotation_index": rot_i,
+                        "character_id": cid,
+                        "character_sample_index": local_i,
+                        "mesh": str(mesh_path),
+                        "preset": str(preset_path),
+                        "pose": str(pose_path),
+                        "expression": str(expression_path) if expression_path else None,
+                        "expression_scale": expression_scale,
+                        "morph_jitter_sigma": args.jitter_sigma,
+                        "morph_jitter_fraction": args.jitter_fraction,
+                        "morph_jitter_slider_count": changed_sliders,
+                        "rotation": [math.degrees(rx), math.degrees(ry), math.degrees(rz)],
+                        "seed": args.seed,
+                    }
+                    mf.write(json.dumps(rec) + "\n")
+
+                    global_idx += 1
+                    if global_idx % 100 == 0:
+                        print(f"Generated {global_idx}/{args.samples * args.rotations_per_mesh}")
+
+                sample_idx += 1
 
     print(f"Done. Generated {global_idx} meshes.")
     print(f"Meshes: {mesh_dir}")
